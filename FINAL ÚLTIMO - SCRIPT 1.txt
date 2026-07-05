@@ -1,0 +1,623 @@
+#!/usr/bin/env bash
+# =============================================================================
+# gbk_analyzer.sh
+# Análisis biofísico-estructural de un genoma bacteriano en formato GenBank
+# Curso: Programación | Herramientas: EMBOSS, NCBI Entrez Direct
+# Uso:  ./gbk_analyzer.sh [-f archivo.gbk] [-a 1|2|3|all] [-o directorio]
+# =============================================================================
+
+set -euo pipefail
+
+ACCESSION=""
+GBK_FILE=""
+OUTPUT_DIR="output"
+ANALYSIS=""
+N_PROTS=50
+
+if tput colors &>/dev/null && [[ $(tput colors) -ge 8 ]]; then
+    RED=$(tput setaf 1); GREEN=$(tput setaf 2); YELLOW=$(tput setaf 3)
+    CYAN=$(tput setaf 6); BOLD=$(tput bold); RESET=$(tput sgr0)
+else
+    RED=""; GREEN=""; YELLOW=""; CYAN=""; BOLD=""; RESET=""
+fi
+
+imprimir_banner() {
+    echo "${BOLD}${CYAN}"
+    echo "╔══════════════════════════════════════════════════════════╗"
+    echo "║           GBK ANALYZER — Análisis Biofísico             ║"
+    echo "║        Script 1 · EMBOSS · GenBank · Bash               ║"
+    echo "╚══════════════════════════════════════════════════════════╝"
+    echo "${RESET}"
+}
+
+uso() {
+    echo "${BOLD}Uso:${RESET}"
+    echo "  $0 [-f archivo.gbk] [-a 1|2|3|all] [-o directorio_salida]"
+    echo ""
+    echo "${BOLD}Opciones:${RESET}"
+    echo "  -f   Archivo .gbk de entrada (si no existe, se descarga con efetch)"
+    echo "  -a   Análisis a ejecutar: 1, 2, 3, o all (por defecto: menú interactivo)"
+    echo "  -o   Directorio de salida (por defecto: ./output)"
+    echo "  -h   Mostrar esta ayuda"
+    echo ""
+    echo "${BOLD}Análisis disponibles:${RESET}"
+    echo "  1 → Extracción y tabla de CDS (genes codificantes)"
+    echo "  2 → Propiedades fisicoquímicas con pepstats (EMBOSS)"
+    echo "  3 → Predicción de estructura secundaria con garnier (EMBOSS)"
+    echo ""
+    echo "${BOLD}Ejemplo:${RESET}"
+    echo "  $0 -f U00096.gbk -a all -o resultados/"
+    exit 0
+}
+
+verificar_dependencias() {
+    echo "${CYAN}▶ Verificando dependencias...${RESET}"
+    local deps=("pepstats" "garnier" "efetch" "awk" "grep")
+    local falta=0
+
+    for cmd in "${deps[@]}"; do
+        if ! command -v "$cmd" &>/dev/null; then
+            echo "${RED}  ✗ No encontrado: ${cmd}${RESET}"
+            falta=1
+        else
+            echo "${GREEN}  ✓ ${cmd}${RESET}"
+        fi
+    done
+
+    if [[ $falta -eq 1 ]]; then
+        echo ""
+        echo "${YELLOW}Instala las dependencias faltantes:${RESET}"
+        echo "  sudo apt install emboss ncbi-entrez-direct"
+        exit 1
+    fi
+    echo ""
+}
+
+solicitar_accession() {
+    echo ""
+    echo "======================================"
+    echo "      INGRESO DE DATOS"
+    echo "======================================"
+    echo ""
+    read -rp "Ingrese el Accession ID de GenBank (ej: U00096.3): " ACCESSION
+
+    if [[ -z "$ACCESSION" ]]; then
+        echo "${RED}Error: debe ingresar un Accession ID.${RESET}"
+        exit 1
+    fi
+    echo ""
+}
+
+obtener_gbk() {
+    local gbk="$1"
+
+    if [[ -f "$gbk" && -s "$gbk" ]]; then
+        echo "${GREEN}▶ Archivo .gbk encontrado: ${gbk}${RESET}"
+        echo ""
+        return 0	x
+    fi
+
+    echo "${CYAN}▶ Descargando ${ACCESSION} desde NCBI...${RESET}"
+
+    if ! efetch -db nuccore -id "$ACCESSION" -format gb > "$gbk" 2>/dev/null; then
+        echo "${RED}  ✗ Error al descargar ${ACCESSION}. Verifica tu conexión y el Accession ID.${RESET}"
+        rm -f "$gbk"
+        exit 1
+    fi
+
+    if [[ ! -s "$gbk" ]]; then
+        echo "${RED}  ✗ El archivo descargado está vacío. Accession inválido o sin conexión.${RESET}"
+        rm -f "$gbk"
+        exit 1
+    fi
+
+    echo "${GREEN}  ✓ Descarga completa → ${gbk}${RESET}"
+    echo ""
+}
+
+extraer_proteinas_fasta() {
+    local gbk="$1"
+    local faa="${OUTPUT_DIR}/proteinas.faa"
+
+    echo "Extrayendo proteínas desde CDS (versión corregida)..."
+
+    awk '
+    BEGIN {
+        seq=""
+        id=0
+        in_cds=0
+    }
+
+    /^     CDS/ {
+        if (seq != "") {
+            print ">prot_" ++id
+            print seq
+        }
+        seq=""
+        in_cds=1
+        next
+    }
+
+    in_cds && /\/translation="/ {
+        match($0, /\/translation="[A-Z]*/)
+        seq = substr($0, RSTART+14, RLENGTH-14)
+        cont=1
+    }
+
+    cont && in_cds {
+        gsub(/[^A-Z]/,"",$0)
+        seq = seq $0
+        if ($0 ~ /"/) {
+            cont=0
+        }
+    }
+
+    /^     [A-Za-z]/ && !/^     CDS/ {
+        if (seq != "") {
+            print ">prot_" ++id
+            print seq
+        }
+        seq=""
+        in_cds=0
+        cont=0
+    }
+
+    /^ORIGIN/ {
+        if (seq != "") {
+            print ">prot_" ++id
+            print seq
+        }
+        exit
+    }
+    ' "$gbk" > "$faa"
+
+    echo "Proteínas extraídas: $(grep -c '^>' "$faa")"
+}
+
+analisis_1_tabla_cds() {
+    local gbk="$1"
+    local salida="${OUTPUT_DIR}/analisis1_tabla_cds.tsv"
+
+    echo "${BOLD}${CYAN}════════════════════════════════════════${RESET}"
+    echo "${BOLD} ANÁLISIS 1: Tabla de CDS codificantes${RESET}"
+    echo "${BOLD}${CYAN}════════════════════════════════════════${RESET}"
+
+    awk '
+    /^     CDS/ {
+        n_cds++
+        coords = $0
+        gsub(/^     CDS +/, "", coords)
+        gsub(/\r/, "", coords)
+        producto = "desconocido"
+        traduccion = ""
+        capturando = 0
+    }
+
+    /\/product=/ && n_cds > 0 {
+        match($0, /\/product="[^"]+"/)
+        producto = substr($0, RSTART+9, RLENGTH-10)
+    }
+
+    /\/translation="/ && n_cds > 0 {
+        capturando = 1
+        match($0, /\/translation="[A-Z]+/)
+        traduccion = substr($0, RSTART+14, RLENGTH-14)
+        if (/translation="[A-Z]+"/) capturando = 0
+    }
+
+    capturando && !/\/translation=/ {
+        gsub(/[^A-Z]/, "", $0)
+        traduccion = traduccion $0
+        if (/"/) {
+            gsub(/"/, "", traduccion)
+            capturando = 0
+        }
+    }
+
+    (/^     [A-Za-z]/ && !/^     CDS/ && n_cds > 0) || /^ORIGIN/ {
+        if (n_cds > 0 && producto != "") {
+            lon_aa = length(traduccion)
+            printf "%d\t%s\t%s\t%d\n", n_cds, producto, coords, lon_aa
+        }
+        if (/^ORIGIN/) n_cds = 0
+    }
+    ' "$gbk" > "$salida"
+
+    local tmp
+    tmp=$(mktemp)
+    echo -e "#CDS\tProducto\tCoordenadas\tLongitud_aa" > "$tmp"
+    cat "$salida" >> "$tmp"
+    mv "$tmp" "$salida"
+
+    local total
+    total=$(grep -c "^[^#]" "$salida" 2>/dev/null || echo 0)
+    echo "  Total de CDS encontrados: ${BOLD}${total}${RESET}"
+    echo ""
+    echo "  Vista previa (primeros 20 registros):"
+    echo "  ${CYAN}$(head -1 "$salida")${RESET}"
+    grep "^[^#]" "$salida" | head -20 | while IFS=$'\t' read -r num prod coord lon; do
+        printf "  %-5s %-45s %-25s %s aa\n" "$num" "${prod:0:44}" "${coord:0:24}" "$lon"
+    done
+
+    echo ""
+    echo "${GREEN}  ✓ Tabla completa guardada en: ${salida}${RESET}"
+    echo ""
+}
+
+parsear_pepstats() {
+    local salida_raw="$1"
+    local salida_tsv="$2"
+
+    awk '
+    function guardar_registro(    lon) {
+        if (proteina != "" && pm != "") {
+            printf "%s\t%s\t%s\t%s\t%s\n",
+                proteina, residuos, pm, pi, carga
+        }
+    }
+
+    /^PEPSTATS of / {
+        guardar_registro()
+        match($0, /PEPSTATS of [^ ]+/)
+        proteina  = substr($0, RSTART + 12, RLENGTH - 12)
+        residuos  = ""
+        pm        = ""
+        pi        = ""
+        carga     = ""
+    }
+
+/^Molecular weight =/ {
+    match($0, /[0-9]+\.[0-9]+/)
+    pm = substr($0, RSTART, RLENGTH)
+
+    match($0, /Residues = *[0-9]+/)
+    residuos = substr($0, RSTART + 11, RLENGTH - 11)
+}
+    /^Isoelectric Point =/ {
+        match($0, /[0-9]+\.[0-9]+/)
+        pi = substr($0, RSTART, RLENGTH)
+    }
+
+/^Average Residue Weight/ {
+    match($0, /Charge *= *-?[0-9.]+/)
+    carga = substr($0, RSTART)
+    gsub(/Charge *= */, "", carga)
+}
+
+    END {
+        guardar_registro()
+    }
+    ' "$salida_raw" > "$salida_tsv"
+}
+
+analisis_2_pepstats() {
+    local faa="${OUTPUT_DIR}/proteinas.faa"
+    local salida_raw="${OUTPUT_DIR}/analisis2_pepstats_raw.txt"
+    local salida_tsv="${OUTPUT_DIR}/analisis2_pepstats_resumen.tsv"
+
+    echo "${BOLD}${CYAN}════════════════════════════════════════${RESET}"
+    echo "${BOLD} ANÁLISIS 2: Propiedades fisicoquímicas (pepstats)${RESET}"
+    echo "${BOLD}${CYAN}════════════════════════════════════════${RESET}"
+
+    if [[ ! -f "$faa" ]]; then
+        echo "${RED}  ✗ Archivo .faa no encontrado. Ejecuta primero la extracción de proteínas.${RESET}"
+        return 1
+    fi
+
+    local n_seqs
+    n_seqs=$(grep -c "^>" "$faa")
+    echo "  Corriendo pepstats sobre ${n_seqs} proteínas..."
+
+    if ! pepstats -sequence "$faa" -outfile "$salida_raw" 2>/tmp/pepstats_err.txt; then
+        echo "${RED}  ✗ pepstats terminó con error:${RESET}"
+        cat /tmp/pepstats_err.txt
+        return 1
+    fi
+
+    if [[ ! -s "$salida_raw" ]]; then
+        echo "${RED}  ✗ pepstats generó un archivo de salida vacío.${RESET}"
+        echo "${YELLOW}    Verifica que el archivo .faa contenga secuencias válidas.${RESET}"
+        return 1
+    fi
+
+    parsear_pepstats "$salida_raw" "$salida_tsv"
+
+    if [[ ! -s "$salida_tsv" ]]; then
+        echo "${RED}  ✗ El parseo de pepstats no produjo registros.${RESET}"
+        echo "${YELLOW}    Revisa el formato de ${salida_raw} manualmente.${RESET}"
+        return 1
+    fi
+
+    local tmp
+    tmp=$(mktemp)
+    echo -e "Proteina\tResiduos\tPeso_Molecular_Da\tpI\tCarga_pH7" > "$tmp"
+    cat "$salida_tsv" >> "$tmp"
+    mv "$tmp" "$salida_tsv"
+
+    local total
+    total=$(grep -c "^[^P]" "$salida_tsv" 2>/dev/null || echo 0)
+
+    echo "  Proteínas analizadas: ${BOLD}${total}${RESET}"
+    echo ""
+    echo "  Vista previa (primeras 10 proteínas):"
+    echo "  ${CYAN}Proteína                          Resid.  Peso_Mol(Da)   pI     Carga pH7${RESET}"
+    grep "^[^P]" "$salida_tsv" | head -10 | \
+    while IFS=$'\t' read -r prot res pm pi carga; do
+        printf "  %-35s %-7s %-14s %-7s %s\n" \
+            "${prot:0:34}" "$res" "$pm" "$pi" "$carga"
+    done
+
+    echo ""
+    echo "${GREEN}  ✓ Resultados completos: ${salida_raw}${RESET}"
+    echo "${GREEN}  ✓ Tabla resumen:        ${salida_tsv}${RESET}"
+    echo ""
+}
+
+analisis_3_garnier() {
+    local faa="${OUTPUT_DIR}/proteinas.faa"
+    local faa_muestra="${OUTPUT_DIR}/proteinas_muestra.faa"
+    local faa_muestra_limpio="${OUTPUT_DIR}/proteinas_muestra_limpio.faa"
+    local salida_raw="${OUTPUT_DIR}/analisis3_garnier_raw.txt"
+    local salida_tsv="${OUTPUT_DIR}/analisis3_garnier_resumen.tsv"
+
+    echo "${BOLD}${CYAN}════════════════════════════════════════${RESET}"
+    echo "${BOLD} ANÁLISIS 3: Estructura secundaria (garnier)${RESET}"
+    echo "${BOLD}${CYAN}════════════════════════════════════════${RESET}"
+
+    if [[ ! -f "$faa" ]]; then
+        echo "${RED}  ✗ Archivo .faa no encontrado. Ejecuta primero la extracción de proteínas.${RESET}"
+        return 1
+    fi
+
+    local total_prots
+    total_prots=$(grep -c "^>" "$faa")
+
+    echo ""
+    echo "  Proteínas disponibles en el archivo: ${BOLD}${total_prots}${RESET}"
+    echo ""
+    echo "  Cantidad de proteínas para Garnier:"
+    echo "  1) 20 proteínas"
+    echo "  2) 40 proteínas"
+    echo "  3) 60 proteínas"
+    echo "  4) 100 proteínas"
+    echo "  5) Todas las proteínas (puede tardar varios minutos)"
+    echo ""
+    read -rp "  Seleccione una opción [1-5]: " muestra
+
+    # FIX 1: limpiar caracteres ocultos de la entrada leída
+    muestra=$(echo "$muestra" | tr -d '\r\n' | xargs)
+
+    case "$muestra" in
+        1) N_PROTS=20 ;;
+        2) N_PROTS=40 ;;
+        3) N_PROTS=60 ;;
+        4) N_PROTS=100 ;;
+        5) N_PROTS="$total_prots" ;;
+        *)
+            echo "${RED}  Opción inválida. Usando 20 proteínas por defecto.${RESET}"
+            N_PROTS=20
+            ;;
+    esac
+
+    # FIX 1: limpiar N_PROTS de cualquier carácter oculto residual
+    N_PROTS=$(echo "$N_PROTS" | tr -d '\r\n')
+
+    # FIX 1: comparación aritmética segura con (( )) en lugar de [[ ]]
+    if (( N_PROTS > total_prots )); then
+        N_PROTS=$total_prots
+    fi
+
+    awk -v limite="$N_PROTS" '
+    /^>/ { count++ }
+    count > limite { exit }
+    { print }
+    ' "$faa" > "$faa_muestra"
+
+    local n_muestra
+    n_muestra=$(grep -c "^>" "$faa_muestra")
+    echo ""
+
+    # LIMPIEZA CORRECTA PARA GARNIER (GOR I)
+    # Garnier solo acepta los 20 aminoácidos estándar: ACDEFGHIKLMNPQRSTVWY
+    # (rechaza X, U, B, Z, *, etc.). Las secuencias de "$faa_muestra" vienen
+    # envueltas en líneas de 60 caracteres, así que primero se reconstruye
+    # la secuencia COMPLETA de cada proteína y luego se filtra por longitud
+    # mínima (>=10 aa) para descartar fragmentos basura.
+    awk '
+    /^>/ {
+        if (header != "" && length(seq) >= 10) {
+            print header
+            print seq
+        }
+        header = $0
+        seq = ""
+        next
+    }
+    {
+        linea = $0
+        gsub(/[^ACDEFGHIKLMNPQRSTVWY]/, "", linea)
+        seq = seq linea
+    }
+    END {
+        if (header != "" && length(seq) >= 10) {
+            print header
+            print seq
+        }
+    }
+    ' "$faa_muestra" > "$faa_muestra_limpio"
+
+    if [[ ! -s "$faa_muestra_limpio" ]] || ! grep -q "^>" "$faa_muestra_limpio"; then
+        echo "${RED}  ✗ No hay secuencias válidas para Garnier después de la limpieza.${RESET}"
+        return 1
+    fi
+
+    echo "  Corriendo garnier sobre muestra de ${BOLD}${n_muestra}${RESET} proteínas..."
+
+    if ! garnier -sequence "$faa_muestra_limpio" -outfile "$salida_raw" 2>/tmp/garnier_err.txt; then
+        echo "${RED}  ✗ garnier terminó con error:${RESET}"
+        cat /tmp/garnier_err.txt
+        return 1
+    fi
+
+    if [[ ! -s "$salida_raw" ]]; then
+        echo "${RED}  ✗ garnier generó un archivo de salida vacío.${RESET}"
+        echo "${YELLOW}    Verifica que el archivo .faa de muestra contenga secuencias válidas.${RESET}"
+        return 1
+    fi
+
+    echo "${CYAN}  DEBUG: mostrando primeras líneas de Garnier output (${salida_raw})${RESET}"
+    head -30 "$salida_raw"
+    echo ""
+
+    awk '
+/^# Sequence:/ {
+    if (proteina != "" && total > 0) {
+        printf "%s\t%d\t%.1f\t%.1f\t%.1f\t%.1f\n",
+            proteina, total,
+            (helix/total)*100,
+            (sheet/total)*100,
+            (turn/total)*100,
+            (coil/total)*100
+    }
+
+    proteina = $3
+    helix = sheet = turn = coil = total = 0
+}
+
+/^helix/ {
+    line = $0
+    gsub(/[^H]/, "", line)
+    helix += length(line)
+    total += length(line)
+}
+
+/^sheet/ {
+    line = $0
+    gsub(/[^E]/, "", line)
+    sheet += length(line)
+    total += length(line)
+}
+
+/^turns/ {
+    line = $0
+    gsub(/[^T]/, "", line)
+    turn += length(line)
+    total += length(line)
+}
+
+/^coil/ {
+    line = $0
+    gsub(/[^C]/, "", line)
+    coil += length(line)
+    total += length(line)
+}
+
+END {
+    if (proteina != "" && total > 0) {
+        printf "%s\t%d\t%.1f\t%.1f\t%.1f\t%.1f\n",
+            proteina, total,
+            (helix/total)*100,
+            (sheet/total)*100,
+            (turn/total)*100,
+            (coil/total)*100
+    }
+}
+' "$salida_raw" > "$salida_tsv"
+
+    if [[ ! -s "$salida_tsv" ]]; then
+        echo "${RED}  ✗ El parseo de garnier no produjo registros.${RESET}"
+        echo "${YELLOW}    Revisa el formato de ${salida_raw} manualmente.${RESET}"
+        return 1
+    fi
+
+    local tmp
+    tmp=$(mktemp)
+    echo -e "Proteina\tResiduos\t%Helix\t%Sheet\t%Turn\t%Coil" > "$tmp"
+    cat "$salida_tsv" >> "$tmp"
+    mv "$tmp" "$salida_tsv"
+
+    local n_resultados
+    n_resultados=$(grep -c "^[^P]" "$salida_tsv" 2>/dev/null || echo 0)
+    echo "  Proteínas con predicción: ${BOLD}${n_resultados}${RESET}"
+    echo ""
+    echo "  ${CYAN}Proteína                          Resid.  %Hélice  %Lámina  %Giro   %Coil${RESET}"
+    grep "^[^P]" "$salida_tsv" | head -15 | \
+    while IFS=$'\t' read -r prot res h e t c; do
+        printf "  %-35s %-7s %-9s %-9s %-9s %s\n" \
+            "${prot:0:34}" "$res" "$h" "$e" "$t" "$c"
+    done
+
+    echo ""
+    echo "${GREEN}  ✓ Resultados completos: ${salida_raw}${RESET}"
+    echo "${GREEN}  ✓ Tabla resumen:        ${salida_tsv}${RESET}"
+    echo ""
+}
+
+menu_interactivo() {
+    echo "${BOLD}Selecciona el análisis a realizar:${RESET}"
+    echo ""
+    echo "  ${CYAN}1)${RESET} Tabla de CDS — extracción de genes codificantes"
+    echo "  ${CYAN}2)${RESET} Propiedades fisicoquímicas — pepstats (EMBOSS)"
+    echo "  ${CYAN}3)${RESET} Estructura secundaria    — garnier (EMBOSS)"
+    echo "  ${CYAN}4)${RESET} Todos los análisis"
+    echo "  ${CYAN}q)${RESET} Salir"
+    echo ""
+    read -rp "  Opción: " opcion
+    echo ""
+
+    case "$opcion" in
+        1) ANALYSIS="1" ;;
+        2) ANALYSIS="2" ;;
+        3) ANALYSIS="3" ;;
+        4) ANALYSIS="all" ;;
+        q|Q) echo "Saliendo."; exit 0 ;;
+        *) echo "${RED}Opción no válida. Usa 1, 2, 3, 4 o q.${RESET}"; exit 1 ;;
+    esac
+}
+
+while getopts ":f:a:o:h" opt; do
+    case "$opt" in
+        f) GBK_FILE="$OPTARG" ;;
+        a) ANALYSIS="$OPTARG" ;;
+        o) OUTPUT_DIR="$OPTARG" ;;
+        h) uso ;;
+        :) echo "${RED}Error: la opción -${OPTARG} requiere un argumento.${RESET}"; uso ;;
+        \?) echo "${RED}Error: opción desconocida -${OPTARG}${RESET}"; uso ;;
+    esac
+done
+
+imprimir_banner
+verificar_dependencias
+
+mkdir -p "$OUTPUT_DIR" data/
+
+if [[ -z "$GBK_FILE" ]]; then
+    solicitar_accession
+    GBK_FILE="data/${ACCESSION}.gbk"
+else
+    ACCESSION=$(basename "$GBK_FILE" .gbk)
+fi
+
+obtener_gbk "$GBK_FILE"
+extraer_proteinas_fasta "$GBK_FILE"
+
+if [[ -z "$ANALYSIS" ]]; then
+    menu_interactivo
+fi
+
+case "$ANALYSIS" in
+    1)   analisis_1_tabla_cds "$GBK_FILE" ;;
+    2)   analisis_2_pepstats ;;
+    3)   analisis_3_garnier ;;
+    all) analisis_1_tabla_cds "$GBK_FILE"
+         analisis_2_pepstats
+         analisis_3_garnier ;;
+    *)   echo "${RED}Análisis no reconocido: '${ANALYSIS}'. Usa 1, 2, 3 o all.${RESET}"; exit 1 ;;
+esac
+
+echo "${BOLD}${GREEN}╔══════════════════════════════════════════════════════════╗"
+echo "║         ✓ Análisis completado exitosamente              ║"
+echo "╚══════════════════════════════════════════════════════════╝${RESET}"
+echo ""
+echo "  Resultados en: ${BOLD}${OUTPUT_DIR}/${RESET}"
+echo ""
